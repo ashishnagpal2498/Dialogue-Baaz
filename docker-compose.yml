@@ -1,0 +1,15 @@
+# M0 skeleton. Only the database is needed for now (pgvector is evaluated in M2,
+# and Postgres is needed for users/history in M4). API/frontend services are added later.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: change-me-locally
+      POSTGRES_DB: dialogues
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+volumes:
+  pgdata:

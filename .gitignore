@@ -1,0 +1,13 @@
+.env
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+# data: keep folders, ignore contents (version datasets with DVC or releases later)
+data/raw/*
+data/interim/*
+data/processed/*
+!data/**/.gitkeep
+# golden set IS versioned: it is small and it is the source of truth for evals
+!data/golden/

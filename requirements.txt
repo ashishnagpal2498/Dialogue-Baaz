@@ -1,0 +1,9 @@
+# M0/M1 (data pipeline). Later modules add their own deps.
+pandas>=2.0
+pydantic>=2.5
+python-dotenv>=1.0
+rapidfuzz>=3.0
+tenacity>=8.2
+tqdm>=4.66
+groq>=0.9           # enrichment + golden-set drafting
+pytest>=8.0
