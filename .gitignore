@@ -11,3 +11,5 @@ data/processed/*
 !data/**/.gitkeep
 # golden set IS versioned: it is small and it is the source of truth for evals
 !data/golden/
+
+reference/
