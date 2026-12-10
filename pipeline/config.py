@@ -20,3 +20,10 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 ENRICH_MODEL = os.getenv("ENRICH_MODEL", "llama-3.3-70b-versatile")
 GOLDEN_MODEL = os.getenv("GOLDEN_MODEL", "llama-3.1-8b-instant")
 SCRAPE_DELAY = float(os.getenv("SCRAPE_DELAY_SECONDS", "1.0"))
+
+# Only reasoning models (gpt-oss, qwen3...) accept this. Leave empty for other models: sending it
+# to a model that does not support it makes the API answer 400.
+REASONING_EFFORT = os.getenv("REASONING_EFFORT", "")            # "low" | "medium" | "high" | ""
+MAX_COMPLETION_TOKENS = int(os.getenv("MAX_COMPLETION_TOKENS", "1500"))
+# Spacing between calls across ALL threads. 0 = no throttle.
+MIN_SECONDS_BETWEEN_CALLS = float(os.getenv("MIN_SECONDS_BETWEEN_CALLS", "2"))
