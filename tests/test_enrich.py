@@ -124,3 +124,133 @@ def test_limit_takes_a_random_sample_not_the_first_rows(workspace):
     }).to_csv(config.CLEAN_CSV, index=False)
     enrich.run(limit=20, workers=1, call=good_call, model="fake")
     assert done_ids(config.ENRICHED_JSONL) != {f"id{i}" for i in range(20)}
+
+class ApiError(Exception):
+    """Looks like the Groq SDK's errors: an exception with an HTTP status_code."""
+
+    def __init__(self, status_code, message="api error"):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def make_rows(count):
+    pd.DataFrame({
+        "id": [f"id{i}" for i in range(count)], "movie": ["M"] * count, "year": [2000] * count,
+        "dialogue": [f"line number {i}" for i in range(count)], "source_id": [f"{i}:0" for i in range(count)],
+    }).to_csv(config.CLEAN_CSV, index=False)
+
+
+def test_which_errors_are_retryable():
+    for status in (400, 401, 403, 404, 422):
+        assert not enrich.is_retryable(ApiError(status))
+    for error in (ApiError(429), ApiError(500), ApiError(503), RuntimeError("boom"), ConnectionError()):
+        assert enrich.is_retryable(error)
+
+
+def test_permanent_errors_are_not_retried(workspace):
+    calls = []
+
+    def bad_request(messages, model):
+        calls.append(1)
+        raise ApiError(400)
+
+    enrich.run(limit=1, workers=1, call=bad_request, model="fake")
+    assert len(calls) == 1                                  # not MAX_ATTEMPTS
+    entry = json.loads(open(enrich.FAILURES_JSONL).readline())
+    assert entry["status_code"] == 400
+
+
+def test_wrong_model_during_a_run_stops_it(workspace):
+    make_rows(20)
+    calls = []
+
+    def model_not_found(messages, model):
+        calls.append(1)
+        time.sleep(0.01)                                    # like a real network call, so the stop can overtake the queue
+        raise ApiError(404, "model does not exist")
+
+    with pytest.raises(SystemExit) as stop:
+        enrich.run(workers=1, call=model_not_found, model="gpt-oss-20bb")
+    assert len(calls) < 20                                  # it stopped instead of trying every row
+    assert "Model not found" in str(stop.value) and "gpt-oss-20bb" in str(stop.value)
+
+
+def test_bad_key_stops_the_run(workspace):
+    def rejected(messages, model):
+        raise ApiError(401)
+
+    with pytest.raises(SystemExit) as stop:
+        enrich.run(workers=1, call=rejected, model="fake")
+    assert "GROQ_API_KEY" in str(stop.value)
+
+
+def test_many_failures_in_a_row_stop_the_run(workspace):
+    make_rows(20)
+    calls = []
+
+    def always_garbage(messages, model):
+        calls.append(1)
+        time.sleep(0.01)
+        return LLMReply("not json", 1, 1)
+
+    with pytest.raises(SystemExit) as stop:
+        enrich.run(workers=1, call=always_garbage, model="fake")
+    assert len(calls) < 20 * enrich.MAX_ATTEMPTS            # it did not grind through all 20 rows
+    assert "failures in a row" in str(stop.value)
+
+
+def test_a_success_resets_the_failure_count(workspace):
+    make_rows(9)
+    four_failed_rows = 4 * enrich.MAX_ATTEMPTS
+    count = {"n": 0}
+
+    def pattern(messages, model):
+        count["n"] += 1
+        # 4 rows fail, 1 row succeeds, 4 rows fail: never 5 in a row, so the run must finish.
+        if count["n"] == four_failed_rows + 1:
+            return good_call(messages, model)
+        return LLMReply("not json", 1, 1)
+
+    stats = enrich.run(workers=1, call=pattern, model="fake")
+    assert (stats["ok"], stats["failed"]) == (1, 8)
+
+
+def test_setup_check_makes_exactly_one_call_and_passes():
+    calls = []
+
+    def fine(messages, model):
+        calls.append(messages)
+        return LLMReply('{"ok": true}', 5, 5)
+
+    enrich.check_setup(fine, "m")
+    assert len(calls) == 1
+    assert "JSON" in calls[0][0]["content"]                 # JSON mode needs the word JSON in the prompt
+
+
+def test_setup_check_stops_on_a_wrong_model_after_one_call():
+    calls = []
+
+    def model_not_found(messages, model):
+        calls.append(1)
+        raise ApiError(404)
+
+    with pytest.raises(SystemExit) as stop:
+        enrich.check_setup(model_not_found, "gpt-oss-20bb")
+    assert len(calls) == 1
+    assert "Model not found" in str(stop.value) and "gpt-oss-20bb" in str(stop.value)
+
+
+def test_setup_check_explains_a_rejected_setting():
+    def rejected(messages, model):
+        raise ApiError(400, "reasoning_effort is not supported with this model")
+
+    with pytest.raises(SystemExit) as stop:
+        enrich.check_setup(rejected, "some-model")
+    assert "REASONING_EFFORT" in str(stop.value)
+
+
+def test_setup_check_ignores_temporary_trouble():
+    for error in (ApiError(429), ApiError(503), ConnectionError("network")):
+        def flaky(messages, model, error=error):
+            raise error
+        enrich.check_setup(flaky, "m")                      # no exception: the real run will retry

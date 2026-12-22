@@ -11,7 +11,7 @@ import random
 import time
 
 from pipeline import config
-from pipeline.enrich import call_groq
+from pipeline.enrich import MAX_CONSECUTIVE_FAILURES, call_groq, check_setup, fatal_message, is_retryable
 from pipeline.report import load_enriched
 
 CANDIDATES_CSV = config.GOLDEN / "candidates.csv"
@@ -67,8 +67,12 @@ def draft_queries(movie: str, dialogue: str, call, model: str) -> list[str]:
         try:
             reply = call(messages, model)
             queries = json.loads(reply.text)["queries"]
-        except Exception:                           # bad JSON, API error, missing key: try again
-            time.sleep(PAUSE_SECONDS)
+        except Exception as exc:
+            if fatal_message(exc, model):
+                raise                               # wrong model or key: stop, do not go on to other dialogues
+            if not is_retryable(exc):
+                break                               # same request, same failure: do not retry
+            time.sleep(PAUSE_SECONDS)               # bad JSON or a temporary API error: try again
             continue
         if isinstance(queries, list) and len(queries) == 2 and all(isinstance(q, str) and q.strip() for q in queries):
             return [q.strip() for q in queries]
@@ -84,25 +88,44 @@ def draft(n: int, call=call_groq, model: str = config.GOLDEN_MODEL) -> tuple[int
 
     rows = load_enriched().to_dict("records")
     picked = pick_dialogues(rows, n)
-    config.GOLDEN.mkdir(parents=True, exist_ok=True)
 
+    # Collect everything first and write the file at the end. If we stop early, no half-written
+    # file is left behind to block the next run.
+    candidates = []
     drafted = 0
     skipped = 0
-    with open(CANDIDATES_CSV, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=COLUMNS) # Creating CSV headers
-        writer.writeheader()
-        for row in picked:
+    skipped_in_a_row = 0
+    for row in picked:
+        try:
             queries = draft_queries(row["movie"], row["dialogue"], call, model)
-            if not queries:
-                skipped += 1
-                continue
-            drafted += 1
-            for number, query in enumerate(queries, start=1):
-                writer.writerow({
-                    "query_id": f"{row['id']}-{number}", "query": query,
-                    "dialogue_id": row["id"], "movie": row["movie"], "dialogue": row["dialogue"],
-                    "approved": "", "also_ok_ids": "", "notes": "",
-                })
+        except Exception as exc:
+            message = fatal_message(exc, model)     # wrong model or key: stop on the very first call
+            if message:
+                raise SystemExit(f"Stopping early: {message}\nNothing was written.") from exc
+            raise
+
+        if not queries:
+            skipped += 1
+            skipped_in_a_row += 1
+            if skipped_in_a_row >= MAX_CONSECUTIVE_FAILURES:
+                raise SystemExit(f"Stopping early: {skipped_in_a_row} dialogues in a row got no usable questions "
+                                 f"(model: {model}). Nothing was written.")
+            continue
+
+        skipped_in_a_row = 0
+        drafted += 1
+        for number, query in enumerate(queries, start=1):
+            candidates.append({
+                "query_id": f"{row['id']}-{number}", "query": query,
+                "dialogue_id": row["id"], "movie": row["movie"], "dialogue": row["dialogue"],
+                "approved": "", "also_ok_ids": "", "notes": "",
+            })
+
+    config.GOLDEN.mkdir(parents=True, exist_ok=True)
+    with open(CANDIDATES_CSV, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=COLUMNS)
+        writer.writeheader()
+        writer.writerows(candidates)
     return drafted, skipped
 
 
@@ -164,6 +187,7 @@ def main() -> None:
     sub.add_parser("finalize")
     args = ap.parse_args()
 
+    check_setup(call_groq, config.GOLDEN_MODEL)
     if args.command == "draft":
         drafted, skipped = draft(args.n)
         print(f"drafted questions for {drafted} dialogues ({skipped} skipped) -> {CANDIDATES_CSV}")

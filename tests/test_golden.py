@@ -164,3 +164,43 @@ def test_finalize_stops_on_an_unknown_id(workspace, capsys):
     with pytest.raises(SystemExit):
         golden.finalize()
     assert "unknown id zzzz" in capsys.readouterr().out
+
+# -------------- API Error ------
+
+class ApiError(Exception):
+    def __init__(self, status_code):
+        super().__init__("api error")
+        self.status_code = status_code
+
+
+def test_wrong_model_stops_drafting_on_the_first_call_and_writes_nothing(workspace):
+    calls = []
+
+    def model_not_found(messages, model):
+        calls.append(1)
+        raise ApiError(404)
+
+    with pytest.raises(SystemExit) as stop:
+        golden.draft(n=4, call=model_not_found, model="no-such-model")
+    assert len(calls) == 1
+    assert "Model not found" in str(stop.value) and "no-such-model" in str(stop.value)
+    assert not golden.CANDIDATES_CSV.exists()              # so the next run is not blocked
+
+
+def test_a_permanent_error_is_not_retried():
+    calls = []
+
+    def bad_request(messages, model):
+        calls.append(1)
+        raise ApiError(400)
+
+    assert golden.draft_queries("Sholay", "Kitne aadmi the", bad_request, "m") == []
+    assert len(calls) == 1
+
+
+def test_drafting_stops_after_too_many_dialogues_in_a_row_fail(workspace, monkeypatch):
+    monkeypatch.setattr(golden, "MAX_CONSECUTIVE_FAILURES", 2)
+    with pytest.raises(SystemExit) as stop:
+        golden.draft(n=4, call=lambda m, mo: LLMReply("nope", 1, 1), model="m")
+    assert "in a row" in str(stop.value)
+    assert not golden.CANDIDATES_CSV.exists()

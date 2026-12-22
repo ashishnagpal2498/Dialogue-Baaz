@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import pandas as pd
-from tenacity import Retrying, stop_after_attempt, wait_exponential
+from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
 from tqdm import tqdm
 
 from pipeline import config
@@ -38,8 +38,55 @@ FAILURES_JSONL = config.PROCESSED / "enrich_failures.jsonl"
 MAX_ATTEMPTS = 5          # was 3
 SEED = 7 
 
+# ---------------------------------------------------------------- fail fast
+# Some errors will NEVER go away however often we retry. Stop on those instead of burning
+# through the whole dataset. Keyed by HTTP status code, with the advice we print.
+FATAL_STATUS = {
+    401: "The API key was rejected. Check GROQ_API_KEY in .env.",
+    403: "Access denied. Check your key's permissions, and that your organization can use this model.",
+    404: "Model not found. Check the model id in .env against your Groq model list.",
+}
+NO_RETRY_STATUS = [400, 422]       # bad request: retrying sends the same request, so it fails the same way
+MAX_CONSECUTIVE_FAILURES = 5       # safety net: this many failures in a row means something is systematically wrong
+
+# A tiny request, sent once BEFORE the real work. Groq's JSON mode wants the word JSON in the prompt.
+PING_MESSAGES = [{"role": "user", "content": 'Reply with this JSON object and nothing else: {"ok": true}'}]
+
+BAD_REQUEST_HINT = ("The API rejected the request. Usual causes: REASONING_EFFORT set for a model that "
+                    "does not support it, or another setting this model does not accept.")
+
 _backoff = wait_exponential(multiplier=2, max=30)
 
+
+def check_setup(call, model: str) -> None:
+    """Make ONE tiny call before the real work, so a wrong model name, a bad key or a bad setting
+    stops us in seconds instead of after hundreds of failed rows."""
+    try:
+        call(PING_MESSAGES, model)
+    except Exception as exc:
+        if is_retryable(exc):
+            return          # temporary trouble (rate limit, network): the real run has retries for that
+        message = fatal_message(exc, model)
+        if message is None:                                          # a 400 or 422
+            message = f"{BAD_REQUEST_HINT} (model: {model}, HTTP {status_of(exc)}, details: {str(exc)[:200]})"
+        raise SystemExit(f"Setup check failed: {message}") from exc
+
+def status_of(exc) -> int | None:
+    """The HTTP status code of an API error, or None for other errors (bad JSON, network...)."""
+    return getattr(exc, "status_code", None)
+
+
+def is_retryable(exc) -> bool:
+    """False when trying again cannot help."""
+    return status_of(exc) not in list(FATAL_STATUS) + NO_RETRY_STATUS
+
+
+def fatal_message(exc, model: str) -> str | None:
+    """A clear stop message if this error means the whole run cannot work, otherwise None."""
+    status = status_of(exc)
+    if status in FATAL_STATUS:
+        return f"{FATAL_STATUS[status]} (model: {model}, HTTP {status})"
+    return None
 
 def _wait_for_retry(retry_state) -> float:
     """How long to sleep before the next attempt.
@@ -103,10 +150,11 @@ class BadReply(ValueError):
 class EnrichError(Exception):
     """Raised when a dialogue fails for good. Carries what we need to diagnose it."""
 
-    def __init__(self, message: str, error_type: str, raw_reply: str | None):
+    def __init__(self, message: str, error_type: str, raw_reply: str | None, status_code: int | None = None):
         super().__init__(message)
         self.error_type = error_type    # e.g. "RateLimitError", "ValidationError", "BadReply"
-        self.raw_reply = raw_reply    
+        self.raw_reply = raw_reply      # the model's last reply, if there was one
+        self.status_code = status_code
 
 @lru_cache(maxsize=1)
 def _client():
@@ -159,7 +207,7 @@ def enrich_one(row: dict, call, model: str) -> tuple[EnrichedDialogue, int, int]
     # the LAST error). Network errors, rate limits AND invalid replies all land here, because
     # parsing happens inside the block: an unparseable reply is simply asked again.
     try:
-        for attempt in Retrying(stop=stop_after_attempt(MAX_ATTEMPTS), wait=WAIT, reraise=True):
+        for attempt in Retrying(stop=stop_after_attempt(MAX_ATTEMPTS), wait=WAIT, reraise=True, retry=retry_if_exception(is_retryable)):
             with attempt:
                 reply = call(messages, model)
                 last_text = reply.text
@@ -169,7 +217,7 @@ def enrich_one(row: dict, call, model: str) -> tuple[EnrichedDialogue, int, int]
     except Exception as exc:
         # After the last retry, re-raise with the evidence attached. A BadReply carries its own text.
         raw = last_text if last_text is not None else getattr(exc, "text", None)
-        raise EnrichError(str(exc), type(exc).__name__, raw) from exc
+        raise EnrichError(str(exc), type(exc).__name__, raw, status_of(exc)) from exc
 
     year = None if pd.isna(row.get("year")) else int(row["year"])   # blank years arrive as NaN
     record = EnrichedDialogue(
@@ -213,7 +261,7 @@ def run(limit: int = 0, workers: int = 3, call=call_groq, model: str = config.EN
     stats = {"ok": 0, "failed": 0, "prompt_tokens": 0, "completion_tokens": 0,
              "remaining": len(df) - len(already)}
     config.PROCESSED.mkdir(parents=True, exist_ok=True)
-
+    failures_in_a_row = 0
     # "a" = append. Existing results are never overwritten.
     with open(config.ENRICHED_JSONL, "a", encoding="utf-8") as out, \
          open(FAILURES_JSONL, "a", encoding="utf-8") as bad, \
@@ -234,11 +282,25 @@ def run(limit: int = 0, workers: int = 3, call=call_groq, model: str = config.EN
                     "id": row["id"],
                     "error_type": getattr(exc, "error_type", type(exc).__name__),
                     "error": str(exc)[:300],
+                    "status_code": status_of(exc),
                     "raw_reply": (getattr(exc, "raw_reply", None) or "")[:1500],   # enough to read, not huge
                 }, ensure_ascii=False) + "\n")
                 bad.flush()
                 stats["failed"] += 1
+                failures_in_a_row += 1
+                # Fail fast. Rule 1: an error that can never succeed (wrong model, bad key) stops the run.
+                # Rule 2: a run of failures in a row means something is systematically wrong.
+                stop_reason = fatal_message(exc, model)
+                if stop_reason is None and failures_in_a_row >= MAX_CONSECUTIVE_FAILURES:
+                    stop_reason = f"{failures_in_a_row} failures in a row. Last error: {str(exc)[:200]}"
+                if stop_reason:
+                    for waiting in futures:
+                        waiting.cancel()        # rows that have not started yet are skipped
+                    raise SystemExit(f"Stopping early: {stop_reason}\n"
+                                     f"Rows finished so far are saved. Fix the cause, then run the same command to continue.")
+
                 continue
+            failures_in_a_row = 0
             out.write(record.model_dump_json() + "\n")
             out.flush()   # push to disk now, so a crash loses at most the in-flight rows
             stats["ok"] += 1
@@ -255,6 +317,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=3, help="parallel calls; lower it if you hit rate limits")
     args = ap.parse_args()
 
+    check_setup(call_groq, config.ENRICH_MODEL)      # fail in seconds if the setup is wrong
     stats = run(args.limit, args.workers)
     print(f"model={config.ENRICH_MODEL} prompt={PROMPT_VERSION}")
     print(f"enriched={stats['ok']} failed={stats['failed']} (see {FAILURES_JSONL.name})")
