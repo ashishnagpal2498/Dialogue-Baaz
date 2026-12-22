@@ -41,3 +41,6 @@ ____
 # Evaluations
 
 A deterministic check is one where the same input always gives the same answer, because it follows fixed rules with no model or human judgment involved.
+
+## Golden Dataset
+A small, trusted list of test questions. Each one is a situation a user might type, plus the dialogue ids that would be a good answer.
