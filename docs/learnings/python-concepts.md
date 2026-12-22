@@ -59,6 +59,19 @@ for m, s, t in zip(movies, situations, tags):
     print(m, s, t)
 ```
 
+## Enumerate
+
+## List
+
+Using list with a dictionary will convert the keys to an array
+```python
+abc = {
+    "name": "Ashish",
+    "place": "Toronto"
+}
+list(abc) # [name,place]
+```
+
 ## Json Loads
 
 
