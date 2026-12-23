@@ -6,13 +6,13 @@
     If the enrichment has bad situation text, you'd build the golden set on sand. So you spot-check it first, with a rule you set in advance.
 """
 import argparse
-import json
 from collections import Counter
 
 import pandas as pd
 
 from pipeline import config
 from pipeline.prompts import EXAMPLE_OUTPUT
+from pipeline.load import load_enriched
 
 # Decide this number BEFORE you look at results, otherwise you will bend it to fit what you see.
 ACCEPT_THRESHOLD = 0.85
@@ -29,12 +29,6 @@ MIN_NAME_LENGTH = 4
 
 PROBLEM_NAMES = ["mentions_movie", "copies_example", "not_translated",
                  "emotion_other_only", "duplicate_situation"]
-
-def load_enriched(path=None) -> pd.DataFrame:
-    path = path or config.ENRICHED_JSONL
-
-    with open(path, encoding="utf-8") as f:
-        return pd.DataFrame([json.loads(line) for line in f if line.strip()])
 
 
 def first_words(text: str, count: int = 3) -> list[str]:

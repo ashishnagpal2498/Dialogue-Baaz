@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from pipeline import config, golden
+from evaluation import golden
+from pipeline import config
 from pipeline.enrich import LLMReply
 
 

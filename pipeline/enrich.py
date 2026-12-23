@@ -261,8 +261,8 @@ def run(limit: int = 0, workers: int = 3, call=call_groq, model: str = config.EN
     stats = {"ok": 0, "failed": 0, "prompt_tokens": 0, "completion_tokens": 0,
              "remaining": len(df) - len(already)}
     config.PROCESSED.mkdir(parents=True, exist_ok=True)
-    failures_in_a_row = 0
     # "a" = append. Existing results are never overwritten.
+    failures_in_a_row = 0
     with open(config.ENRICHED_JSONL, "a", encoding="utf-8") as out, \
          open(FAILURES_JSONL, "a", encoding="utf-8") as bad, \
          ThreadPoolExecutor(max_workers=workers) as pool:

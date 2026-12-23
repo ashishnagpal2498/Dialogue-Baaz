@@ -8,8 +8,9 @@ import ast
 import sys
 
 import pandas as pd
-
+import json
 from pipeline import config
+
 
 DEFAULT_CSV = config.RAW / "dialogues.csv"
 
@@ -85,6 +86,11 @@ def load_dialogues(path=DEFAULT_CSV) -> pd.DataFrame:
     # print(df.sample(5, random_state=1))
     return out
 
+def load_enriched(path=None) -> pd.DataFrame:
+    path = path or config.ENRICHED_JSONL
+
+    with open(path, encoding="utf-8") as f:
+        return pd.DataFrame([json.loads(line) for line in f if line.strip()])
 
 if __name__ == "__main__":
     load_dialogues(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_CSV)

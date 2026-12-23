@@ -199,15 +199,15 @@ def test_many_failures_in_a_row_stop_the_run(workspace):
     assert "failures in a row" in str(stop.value)
 
 
-def test_a_success_resets_the_failure_count(workspace):
+def test_a_success_resets_the_failure_count(workspace, monkeypatch):
+    monkeypatch.setattr(enrich, "MAX_ATTEMPTS", 1)       # one call per row, so call number = row number
     make_rows(9)
-    four_failed_rows = 4 * enrich.MAX_ATTEMPTS
     count = {"n": 0}
 
     def pattern(messages, model):
         count["n"] += 1
-        # 4 rows fail, 1 row succeeds, 4 rows fail: never 5 in a row, so the run must finish.
-        if count["n"] == four_failed_rows + 1:
+        time.sleep(0.01)                                 # like a real network call, so results arrive one by one, in call order
+        if count["n"] == 5:                              # rows 1-4 fail, row 5 works, rows 6-9 fail
             return good_call(messages, model)
         return LLMReply("not json", 1, 1)
 

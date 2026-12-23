@@ -1,6 +1,6 @@
 import pandas as pd
 
-from pipeline import report
+from evaluation import report
 from pipeline.prompts import EXAMPLE_OUTPUT
 
 

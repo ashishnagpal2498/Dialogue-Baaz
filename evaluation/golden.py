@@ -12,7 +12,7 @@ import time
 
 from pipeline import config
 from pipeline.enrich import MAX_CONSECUTIVE_FAILURES, call_groq, check_setup, fatal_message, is_retryable
-from pipeline.report import load_enriched
+from pipeline.load import load_enriched
 
 CANDIDATES_CSV = config.GOLDEN / "candidates.csv"
 DEV_JSONL = config.GOLDEN / "golden_dev.jsonl"
