@@ -5,6 +5,9 @@ import pytest
 from evaluation import retrieval_eval
 from pipeline import config
 from retrieval.corpus import VARIANTS
+import numpy as np
+
+from retrieval.embedding import EmbeddingSearch
 
 
 def make_row(dialogue_id, dialogue, situation):
@@ -59,3 +62,34 @@ def test_results_print_as_a_table(workspace, capsys):
     retrieval_eval.print_results(retrieval_eval.run_baseline("dev", ks=(1, 3)), "dev")
     out = capsys.readouterr().out
     assert "recall@1" in out and "pure luck" in out and "situation" in out
+
+# --------- Retreival -------
+
+class BagOfWords:
+    """A toy 'embedding model' (see test_embedding.py)."""
+
+    vocabulary = ["headcount", "group", "villain", "plan", "charge", "exact", "incident"]
+
+    def encode(self, texts, **kwargs):
+        rows = []
+        for text in texts:
+            words = text.lower().replace(".", " ").split()          # ignore full stops: "charge." counts as "charge"
+            rows.append([words.count(word) for word in self.vocabulary])
+        return np.array(rows, dtype=float)
+
+
+def test_run_system_scores_an_embedding_search_and_times_it(workspace):
+    def make_search(ids, texts):
+        return EmbeddingSearch(ids, texts, BagOfWords())
+
+    results = retrieval_eval.run_system(make_search, "dev", ks=(1, 3))
+    situation = results[1]
+    assert situation["scores"]["recall@1"] == 1.0
+    assert situation["index_seconds"] >= 0 and situation["ms_per_question"] >= 0
+
+
+def test_the_table_shows_the_system_name_and_timings(workspace, capsys):
+    results = retrieval_eval.run_baseline("dev", ks=(1, 3))
+    retrieval_eval.print_results(results, "dev", "my-model")
+    out = capsys.readouterr().out
+    assert "my-model" in out and "ms/question" in out and "index (s)" in out

@@ -45,3 +45,7 @@ def evaluate(search, items: list[dict], ks=(1, 3, 5, 10)) -> tuple[dict, list[st
 
     scores = {name: total / len(items) for name, total in totals.items()}
     return scores, misses
+
+# The key design idea is that a search system is just a function: search(query, top_k) returns a list of dialogue ids, best first. 
+# Keyword search, each embedding model, and hybrid search all fit that shape, so one scorer judges them all. 
+# The same trick as call_groq: one interface, swap the inside.
