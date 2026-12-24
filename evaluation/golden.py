@@ -14,9 +14,6 @@ from pipeline import config
 from pipeline.enrich import MAX_CONSECUTIVE_FAILURES, call_groq, check_setup, fatal_message, is_retryable
 from pipeline.load import load_enriched
 
-CANDIDATES_CSV = config.GOLDEN / "candidates.csv"
-DEV_JSONL = config.GOLDEN / "golden_dev.jsonl"
-TEST_JSONL = config.GOLDEN / "golden_test.jsonl"
 COLUMNS = ["query_id", "query", "dialogue_id", "movie", "dialogue", "approved", "also_ok_ids", "notes"]
 
 MAX_TRIES = 3          # per dialogue
@@ -31,6 +28,51 @@ Write 2 different first-person messages where this dialogue would be a great fit
 
 Do NOT reuse distinctive words from the dialogue. Do NOT mention the movie or the dialogue.
 Reply with ONLY JSON like this: {"queries": ["first message", "second message"]}"""
+
+# Batch update for creating golden dataset
+# ----------------------- batches of candidates -----------------------------------------
+def number_part(path) -> str:
+    """'candidates_2.csv' -> '2'.  'candidates.csv' -> ''."""
+    return path.stem.replace("candidates", "").lstrip("_")
+
+
+def batch_number(path) -> int:
+    """candidates.csv is batch 1, candidates_2.csv is batch 2, and so on."""
+    part = number_part(path)
+    if part.isdigit():
+        return int(part)
+    return 1
+
+
+def batch_files() -> list:
+    """Every candidates file, in batch order. Files like candidates_old.csv are ignored."""
+    found = []
+    for path in config.GOLDEN.glob("candidates*.csv"):
+        if path.name == "candidates.csv" or number_part(path).isdigit():
+            found.append(path)
+    return sorted(found, key=batch_number)          # numeric order: batch 2 comes before batch 10
+
+
+def next_batch_path():
+    files = batch_files()
+    if not files:
+        return config.GOLDEN / "candidates.csv"
+    return config.GOLDEN / f"candidates_{batch_number(files[-1]) + 1}.csv"
+
+
+def read_batch(path) -> list[dict]:
+    with open(path, encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def used_dialogue_ids() -> set[str]:
+    """Dialogues that already have drafted questions in some batch."""
+    used = set()
+    for path in batch_files():
+        for row in read_batch(path):
+            used.add(row["dialogue_id"])
+    return used
+# ------------------------------
 
 def pick_dialogues(rows: list[dict], n: int, seed: int = 7) -> list[dict]:
     """Pick about n dialogues, spread evenly across emotions, in a repeatable random order."""
@@ -81,16 +123,16 @@ def draft_queries(movie: str, dialogue: str, call, model: str) -> list[str]:
 
 # Draft the situations based on dialogues
 def draft(n: int, call=call_groq, model: str = config.GOLDEN_MODEL) -> tuple[int, int]:
-    """Write candidates.csv. Returns (dialogues drafted, dialogues skipped)."""
-    if CANDIDATES_CSV.exists():
-        # You may have spent an hour approving rows in this file. Never overwrite it silently.
-        raise SystemExit(f"{CANDIDATES_CSV} already exists, so I will not overwrite it. Move or delete it first.")
-
-    rows = load_enriched().to_dict("records")
+    """Write the next candidates file. Returns (dialogues drafted, dialogues skipped)."""
+    used = used_dialogue_ids()
+    rows = [row for row in load_enriched().to_dict("records") if row["id"] not in used]
+    if not rows:
+       # You may have spent an hour approving rows in this file. Never overwrite it silently.
+        raise SystemExit("Every enriched dialogue already has drafted questions. Enrich more dialogues first.")
     picked = pick_dialogues(rows, n)
 
     # Collect everything first and write the file at the end. If we stop early, no half-written
-    # file is left behind to block the next run.
+    # file is left behind to confuse the next run.
     candidates = []
     drafted = 0
     skipped = 0
@@ -122,7 +164,7 @@ def draft(n: int, call=call_groq, model: str = config.GOLDEN_MODEL) -> tuple[int
             })
 
     config.GOLDEN.mkdir(parents=True, exist_ok=True)
-    with open(CANDIDATES_CSV, "w", newline="", encoding="utf-8") as f:
+    with open(next_batch_path(), "w", newline="", encoding="utf-8") as f: # Ash: Getting file name dynamically
         writer = csv.DictWriter(f, fieldnames=COLUMNS)
         writer.writeheader()
         writer.writerows(candidates)
@@ -140,18 +182,45 @@ def split_for(dialogue_id: str) -> str:
         return "test"
     return "dev"
 
+def status() -> int:
+    """Print how far the approving has got. Returns the total number of approved questions."""
+    files = batch_files()
+    if not files:
+        print("No candidates files yet. Run: draft")
+        return 0
+
+    total_approved = 0
+    for path in files:
+        rows = read_batch(path)
+        approved = sum(1 for row in rows if row["approved"].strip() == "1")
+        rejected = sum(1 for row in rows if row["approved"].strip() == "0")
+        not_reviewed = len(rows) - approved - rejected
+        total_approved += approved
+        print(f"{path.name:<20} questions: {len(rows):>4}   approved: {approved:>4}   "
+              f"rejected: {rejected:>4}   not reviewed: {not_reviewed:>4}")
+    print(f"total approved: {total_approved}   (aim for about 150: roughly 30% go to the locked test split)")
+    return total_approved
 
 def finalize() -> tuple[int, int]:
-    """Turn the rows you approved (approved = 1) into the golden files."""
+    """Turn the rows you approved (approved = 1), from ALL batches, into the golden files."""
+    files = batch_files()
+    if not files:
+        raise SystemExit("No candidates files found. Run: draft")
+
     known_ids = set(row["id"] for row in load_enriched().to_dict("records"))
 
     dev = []
     test = []
     problems = []
-    with open(CANDIDATES_CSV, encoding="utf-8", newline="") as f:
-        for row in csv.DictReader(f):
+    seen_query_ids = set()
+    for path in files:
+        for row in read_batch(path):
             if row["approved"].strip() != "1":
                 continue
+
+            if row["query_id"] in seen_query_ids:
+                problems.append(f"{path.name}: {row['query_id']} appears more than once")
+            seen_query_ids.add(row["query_id"])
 
             # The dialogue the question was drafted from, plus any others you decided also fit.
             relevant_ids = [row["dialogue_id"]]
@@ -161,7 +230,7 @@ def finalize() -> tuple[int, int]:
 
             for dialogue_id in relevant_ids:
                 if dialogue_id not in known_ids:
-                    problems.append(f"{row['query_id']}: unknown id {dialogue_id}")
+                    problems.append(f"{path.name}: {row['query_id']}: unknown id {dialogue_id}")
 
             item = {"query_id": row["query_id"], "query": row["query"], "relevant_ids": relevant_ids}
             if split_for(row["dialogue_id"]) == "test":
@@ -171,27 +240,31 @@ def finalize() -> tuple[int, int]:
 
     if problems:
         print("\n".join(problems))
-        raise SystemExit("Fix those ids in candidates.csv (also_ok_ids), then run finalize again.")
+        raise SystemExit("Fix those rows in the candidates files, then run finalize again.")
 
-    for path, items in [(DEV_JSONL, dev), (TEST_JSONL, test)]:
-        with open(path, "w", encoding="utf-8") as f:
+    for name, items in [("golden_dev.jsonl", dev), ("golden_test.jsonl", test)]:
+        with open(config.GOLDEN / name, "w", encoding="utf-8") as f:
             for item in items:
                 f.write(json.dumps(item, ensure_ascii=False) + "\n")
     return len(dev), len(test)
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="command", required=True)
     drafting = sub.add_parser("draft")
-    drafting.add_argument("--n", type=int, default=100, help="how many dialogues to draft questions for")
+    drafting.add_argument("--n", type=int, default=50, help="how many dialogues to draft questions for")
+    sub.add_parser("status")
     sub.add_parser("finalize")
     args = ap.parse_args()
 
-    check_setup(call_groq, config.GOLDEN_MODEL)
     if args.command == "draft":
+        check_setup(call_groq, config.GOLDEN_MODEL)      # fail in seconds if the setup is wrong
         drafted, skipped = draft(args.n)
-        print(f"drafted questions for {drafted} dialogues ({skipped} skipped) -> {CANDIDATES_CSV}")
-        print("Next: open it, put 1 in 'approved' for good questions, and list other fitting ids in 'also_ok_ids'.")
+        print(f"drafted questions for {drafted} dialogues ({skipped} skipped) -> {batch_files()[-1]}")
+        print("Next: open that file, put 1 in 'approved' for good questions, and list other fitting ids in 'also_ok_ids'.")
+    elif args.command == "status":
+        status()
     else:
         dev, test = finalize()
         print(f"golden_dev: {dev} questions   golden_test: {test} questions")
